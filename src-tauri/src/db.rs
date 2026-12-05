@@ -657,23 +657,28 @@ fn conversation_messages(history: &[ChatMessage], system_prompt: &str) -> Vec<LL
     let mut messages = vec![LLMMessage {
         role: LLMMessageRole::System,
         content: system_prompt.to_string(),
-        tool_call_id: None,
-        tool_name: None,
-        tool_args: None,
-        tool_calls: None,
+        ..Default::default()
     }];
     let mut last_call_id = None;
+    // Reasoning recorded for the assistant message that follows it. Providers
+    // such as reflection/beam and DeepSeek reasoner reject a history where an
+    // earlier assistant message has no reasoning, so every `thought` record is
+    // attached to the assistant message rebuilt from the records after it.
+    let mut pending_reasoning: Option<String> = None;
     for (index, message) in history.iter().enumerate() {
         match message.role.as_str() {
             "user" => {
+                pending_reasoning = None;
                 messages.push(LLMMessage {
                     role: LLMMessageRole::User,
                     content: message.content.clone(),
-                    tool_call_id: None,
-                    tool_name: None,
-                    tool_args: None,
-                    tool_calls: None,
+                    ..Default::default()
                 });
+            }
+            "thought" => {
+                pending_reasoning
+                    .get_or_insert_with(String::new)
+                    .push_str(&message.content);
             }
             "tool_call" => {
                 let (call_id, name, args) = if let Some(data) = &message.data {
@@ -701,9 +706,6 @@ fn conversation_messages(history: &[ChatMessage], system_prompt: &str) -> Vec<LL
                 messages.push(LLMMessage {
                     role: LLMMessageRole::Assistant,
                     content: String::new(),
-                    tool_call_id: None,
-                    tool_name: None,
-                    tool_args: None,
                     tool_calls: Some(vec![json!({
                         "id": call_id,
                         "type": "function",
@@ -712,6 +714,8 @@ fn conversation_messages(history: &[ChatMessage], system_prompt: &str) -> Vec<LL
                             "arguments": args,
                         }
                     })]),
+                    reasoning: pending_reasoning.take(),
+                    ..Default::default()
                 });
             }
             "tool_result" => {
@@ -747,6 +751,7 @@ fn conversation_messages(history: &[ChatMessage], system_prompt: &str) -> Vec<LL
                     tool_name: Some(name),
                     tool_args: None,
                     tool_calls: None,
+                    reasoning: None,
                 });
             }
             "assistant" => {
@@ -754,11 +759,11 @@ fn conversation_messages(history: &[ChatMessage], system_prompt: &str) -> Vec<LL
                     messages.push(LLMMessage {
                         role: LLMMessageRole::Assistant,
                         content: message.content.clone(),
-                        tool_call_id: None,
-                        tool_name: None,
-                        tool_args: None,
-                        tool_calls: None,
+                        reasoning: pending_reasoning.take(),
+                        ..Default::default()
                     });
+                } else {
+                    pending_reasoning = None;
                 }
             }
             _ => {}
@@ -844,4 +849,72 @@ pub async fn initialize(app: &AppHandle) -> Result<SqlitePool, Box<dyn std::erro
     set_pool(pool.clone());
 
     Ok(pool)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(role: &str, content: &str, data: Option<Value>) -> ChatMessage {
+        ChatMessage {
+            role: role.to_string(),
+            content: content.to_string(),
+            data,
+        }
+    }
+
+    /// Models that require their reasoning back reject a history where an
+    /// earlier assistant message has none, so a stored `thought` record has to
+    /// end up on the assistant message rebuilt from the records after it.
+    #[test]
+    fn thoughts_are_attached_to_the_assistant_messages_they_belong_to() {
+        let history = vec![
+            record("user", "add a payments action", None),
+            record("thought", "first reasoning", None),
+            record(
+                "tool_call",
+                "",
+                Some(json!({
+                    "id": "call_1",
+                    "name": "read_schema",
+                    "arguments": { "resource": "sales" }
+                })),
+            ),
+            record(
+                "tool_result",
+                "{}",
+                Some(json!({ "id": "call_1", "name": "read_schema", "result": {} })),
+            ),
+            record("thought", "second reasoning", None),
+            record("assistant", "done", None),
+            record("user", "thanks", None),
+            record("thought", "third reasoning", None),
+            record("assistant", "welcome", None),
+        ];
+
+        let messages = conversation_messages(&history, "system");
+        let assistants = messages
+            .iter()
+            .filter(|message| matches!(message.role, LLMMessageRole::Assistant))
+            .collect::<Vec<_>>();
+
+        assert_eq!(assistants.len(), 3);
+        assert_eq!(assistants[0].reasoning.as_deref(), Some("first reasoning"));
+        assert_eq!(assistants[1].reasoning.as_deref(), Some("second reasoning"));
+        assert_eq!(assistants[2].reasoning.as_deref(), Some("third reasoning"));
+        assert!(assistants[0].tool_calls.is_some());
+    }
+
+    /// Reasoning must never leak onto a user message or past a new user turn.
+    #[test]
+    fn reasoning_stops_at_user_turns() {
+        let history = vec![
+            record("thought", "orphan reasoning", None),
+            record("user", "hi", None),
+            record("assistant", "hello", None),
+        ];
+
+        let messages = conversation_messages(&history, "system");
+        assert!(messages.iter().all(|message| message.reasoning.is_none()));
+    }
 }

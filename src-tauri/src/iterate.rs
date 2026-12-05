@@ -196,6 +196,7 @@ pub async fn run_iterate_loop(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
             LLMMessage {
                 role: LLMMessageRole::User,
@@ -204,6 +205,7 @@ pub async fn run_iterate_loop(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
         ];
 
@@ -278,6 +280,7 @@ pub async fn run_iterate_loop(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
             LLMMessage {
                 role: LLMMessageRole::User,
@@ -286,6 +289,7 @@ pub async fn run_iterate_loop(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
         ];
 
@@ -360,6 +364,7 @@ pub async fn run_iterate_loop(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
             LLMMessage {
                 role: LLMMessageRole::User,
@@ -368,6 +373,7 @@ pub async fn run_iterate_loop(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
         ];
 

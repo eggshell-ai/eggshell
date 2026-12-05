@@ -80,6 +80,7 @@ pub async fn run_max_breakdown(
             tool_name: None,
             tool_args: None,
             tool_calls: None,
+            reasoning: None,
         },
         LLMMessage {
             role: LLMMessageRole::User,
@@ -96,6 +97,7 @@ once, in Markdown only.\n\n{}",
             tool_name: None,
             tool_args: None,
             tool_calls: None,
+            reasoning: None,
         },
     ];
 
@@ -281,6 +283,7 @@ pub async fn run_max_execution(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
             LLMMessage {
                 role: LLMMessageRole::User,
@@ -289,6 +292,7 @@ pub async fn run_max_execution(
                 tool_name: None,
                 tool_args: None,
                 tool_calls: None,
+                reasoning: None,
             },
         ];
 

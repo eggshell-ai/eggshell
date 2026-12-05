@@ -184,8 +184,11 @@ impl AgentService {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            // `reasoning` is the provider-neutral name; `thought` is what the
+            // providers returned before it was carried back to the model.
             let thought = response
-                .get("thought")
+                .get("reasoning")
+                .or_else(|| response.get("thought"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
@@ -236,6 +239,9 @@ impl AgentService {
                 tool_name: None,
                 tool_args: None,
                 tool_calls: Some(tool_calls.clone()),
+                // Models that require their reasoning back (reflection/beam,
+                // DeepSeek reasoner) reject the next request without it.
+                reasoning: if thought.trim().is_empty() { None } else { Some(thought.clone()) },
             });
 
             if tool_calls.is_empty() {
@@ -514,6 +520,7 @@ impl AgentService {
                     tool_name: None,
                     tool_args: None,
                     tool_calls: None,
+                    reasoning: None,
                 },
             );
         }
@@ -634,6 +641,7 @@ fn tool_message(id: Option<String>, name: &str, args: Value, result: Value) -> L
         tool_name: Some(name.to_owned()),
         tool_args: Some(args),
         tool_calls: None,
+        reasoning: None,
     }
 }
 
@@ -731,6 +739,7 @@ mod tests {
             tool_name: None,
             tool_args: None,
             tool_calls: None,
+            reasoning: None,
         }
     }
 
@@ -854,6 +863,113 @@ mod tests {
         }
     }
 
+    fn user_message(content: &str) -> LLMMessage {
+        LLMMessage {
+            role: LLMMessageRole::User,
+            content: content.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Records every request it is asked to complete and answers with one tool
+    /// call (carrying reasoning) before a final answer, so the follow-up request
+    /// can be inspected.
+    struct RecordingLlm {
+        requests: std::sync::Mutex<Vec<Vec<LLMMessage>>>,
+    }
+
+    #[async_trait]
+    impl LLMService for RecordingLlm {
+        async fn execute_prompt(
+            &self,
+            _prompt: &str,
+            _context: Option<&Map<String, Value>>,
+        ) -> LlmResult<String> {
+            Ok(String::new())
+        }
+
+        async fn execute_prompt_with_tools(
+            &self,
+            messages: &[LLMMessage],
+            _tools: &[Box<dyn Tool>],
+            _context: Option<&Map<String, Value>>,
+        ) -> LlmResult<Value> {
+            self.requests
+                .lock()
+                .expect("request lock")
+                .push(messages.to_vec());
+            let called_tool = messages
+                .iter()
+                .any(|message| matches!(message.role, LLMMessageRole::Tool));
+            if called_tool {
+                Ok(json!({ "content": "done", "reasoning": "finish", "tool_calls": [] }))
+            } else {
+                Ok(json!({
+                    "content": "",
+                    "reasoning": "plan the call",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": { "name": "noop", "arguments": { "projectPath": "/tmp/project" } }
+                    }]
+                }))
+            }
+        }
+    }
+
+    struct NoopTool {
+        parameters: Map<String, Value>,
+    }
+
+    #[async_trait]
+    impl Tool for NoopTool {
+        fn name(&self) -> &str {
+            "noop"
+        }
+        fn description(&self) -> &str {
+            "Does nothing."
+        }
+        fn parameters(&self) -> &Map<String, Value> {
+            &self.parameters
+        }
+        async fn execute(&self, _args: Value) -> LlmResult<Value> {
+            Ok(json!({ "success": true }))
+        }
+    }
+
+    /// A model that requires its reasoning back (reflection/beam, DeepSeek
+    /// reasoner) rejects the next request when the assistant message carrying the
+    /// tool call has none, so the agent loop must keep it.
+    #[tokio::test]
+    async fn assistant_reasoning_is_kept_on_the_message_sent_back() {
+        let llm = Arc::new(RecordingLlm {
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let agent =
+            AgentService::with_skills(Arc::clone(&llm) as Arc<dyn LLMService>, Vec::new());
+
+        agent
+            .run_agent(
+                vec![system_message("system"), user_message("do it")],
+                vec![Box::new(NoopTool { parameters: Map::new() })],
+                AgentOptions {
+                    max_turns: Some(5),
+                    ..agent_options()
+                },
+            )
+            .await
+            .expect("agent run");
+
+        let requests = llm.requests.lock().expect("request lock");
+        assert_eq!(requests.len(), 2, "one tool turn and one final turn");
+        let assistant = requests[1]
+            .iter()
+            .find(|message| matches!(message.role, LLMMessageRole::Assistant))
+            .expect("assistant message");
+        assert_eq!(assistant.reasoning.as_deref(), Some("plan the call"));
+        assert!(assistant.tool_calls.is_some());
+    }
+
     fn agent_options() -> AgentOptions {
         AgentOptions {
             project_path: Some("/tmp/project".to_string()),
@@ -964,6 +1080,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         tool_calls: None,
+                        reasoning: None,
                     },
                 ],
                 vec![Box::new(AlwaysOkTool {
@@ -1047,6 +1164,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         tool_calls: None,
+                        reasoning: None,
                     },
                 ],
                 vec![Box::new(FailingTool::new())],
@@ -1144,6 +1262,7 @@ mod tests {
                         tool_name: None,
                         tool_args: None,
                         tool_calls: None,
+                        reasoning: None,
                     },
                 ],
                 vec![Box::new(OkTool {
