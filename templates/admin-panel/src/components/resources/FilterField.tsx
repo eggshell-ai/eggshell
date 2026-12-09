@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { Form, Input as AntInput, Select, Checkbox, Row, Col } from 'antd';
 import type { FieldConfig } from '../../types/resource';
-import { loadResourceRecords, toResourceOptions } from '../../utils/resourceOptions';
+import { filterSelectableRecords, loadResourceRecords, toResourceOptions } from '../../utils/resourceOptions';
 import type { ResourceOption } from '../../utils/resourceOptions';
 
 /** Name of the hidden form field tracking the "Is Empty" checkbox per field */
@@ -43,9 +43,13 @@ const FilterField: React.FC<FilterFieldProps> = ({ field }) => {
     }
 
     let cancelled = false;
-    loadResourceRecords(field.resource)
+    loadResourceRecords(field.resource, field.optionFilters)
       .then((records) => {
-        if (!cancelled) setResourceOptions(toResourceOptions(records, field.resource));
+        if (!cancelled) {
+          setResourceOptions(
+            toResourceOptions(filterSelectableRecords(records, field), field.resource)
+          );
+        }
       })
       .catch(() => {
         if (!cancelled) setResourceOptions([]);

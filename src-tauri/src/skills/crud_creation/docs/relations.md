@@ -81,6 +81,12 @@ Mark the self-reference `filterable: true` to filter the list by parent. The fil
 dropdown lists the referenced records (using the same title field), not field names —
 select a record to show only its direct children.
 
+The self-link also honours option scoping: `selectableWhen` on the resource (or
+`optionFilter` on the parent field) restricts which records appear in the parent
+dropdown, on top of the automatic self/descendant exclusion. For example, a
+chart-of-accounts marked `selectableWhen: "data.isMain === true"` only offers
+main-level accounts as parents. See `docs/option_filters.md`.
+
 ## Editing an existing resource
 
 To add a parent to a resource that is already synced, use `sync_schema` operations

@@ -29,6 +29,7 @@ export function defineResource<T = any>(config: {
   };
   actions?: ResourceAction[];
   titleField?: string;
+  selectableWhen?: string;
 }): Resource<T> {
   const service = config.service || (config.endpoint ? createCrudService<T>(config.endpoint) : undefined);
   
@@ -70,6 +71,7 @@ export function defineResource<T = any>(config: {
     ),
     endpoint: config.endpoint || (service as any)?.endpoint,
     titleField: config.titleField,
+    selectableWhen: config.selectableWhen,
   };
 
   resourceRegistry[config.name] = resource;

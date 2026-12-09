@@ -25,19 +25,89 @@ export const toResourceOptions = (items: any[], resource?: Resource | any): Reso
     value: item?.id ?? item?.value ?? item,
   }));
 
+/** Request config that narrows a resource fetch with `optionFilters`. */
+const optionFilterConfig = (filters?: Record<string, any>) =>
+  filters && Object.keys(filters).length > 0 ? { params: { filters } } : undefined;
+
 /** Fetches every record of a referenced resource (empty list when it has no service). */
-export const loadResourceRecords = async (resource?: Resource | any): Promise<any[]> => {
+export const loadResourceRecords = async (
+  resource?: Resource | any,
+  filters?: Record<string, any>
+): Promise<any[]> => {
   const service = resource?.service;
   if (!service) return [];
+  const config = optionFilterConfig(filters);
   if (typeof service.list === 'function') {
-    const data = await service.list();
+    const data = await service.list(config);
     return Array.isArray(data) ? data : [];
   }
   if (typeof service.query === 'function') {
-    const data = await service.query();
+    const data = await service.query(config);
     return Array.isArray(data) ? data : [];
   }
   return [];
+};
+
+/** Fetches a single record of a referenced resource (undefined when unavailable). */
+export const loadResourceRecord = async (
+  resource?: Resource | any,
+  id?: any
+): Promise<any | undefined> => {
+  const service = resource?.service;
+  if (!service || typeof service.get !== 'function') return undefined;
+  if (id === undefined || id === null || id === '') return undefined;
+  try {
+    return await service.get(id);
+  } catch (error) {
+    console.warn('[resourceOptions] Could not load the current selection:', error);
+    return undefined;
+  }
+};
+
+/**
+ * Predicate deciding which records may be selected: the field's `optionFilter`,
+ * else the referenced resource's `selectableWhen`.
+ */
+export const optionFilterOf = (field: FieldConfig): string => {
+  const explicit = typeof field.optionFilter === 'string' ? field.optionFilter.trim() : '';
+  if (explicit) return explicit;
+
+  const resource = field.resource;
+  const fallback =
+    resource && typeof resource === 'object' ? resource.selectableWhen : undefined;
+  return typeof fallback === 'string' ? fallback.trim() : '';
+};
+
+/**
+ * Drops records the option predicate rejects.
+ *
+ * The predicate is evaluated with `data` bound to the record, mirroring
+ * `displayRules`/`computeExpression`. A record whose predicate throws is kept so
+ * a typo hides nothing unexpectedly; the failure is logged once per field.
+ */
+const warnedOptionFilters = new Set<string>();
+
+export const filterSelectableRecords = (items: any[], field: FieldConfig): any[] => {
+  const list = Array.isArray(items) ? items : [];
+  const expression = optionFilterOf(field);
+  if (!expression) return list;
+
+  return list.filter((record) => {
+    const data = record;
+    try {
+      // eslint-disable-next-line no-eval
+      return Boolean(eval(expression));
+    } catch (error) {
+      if (!warnedOptionFilters.has(field.name)) {
+        warnedOptionFilters.add(field.name);
+        console.warn(
+          `[resourceOptions] optionFilter for "${field.name}" failed and is ignored:`,
+          error
+        );
+      }
+      return true;
+    }
+  });
 };
 
 /**

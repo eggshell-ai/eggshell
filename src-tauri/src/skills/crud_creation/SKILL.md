@@ -93,6 +93,7 @@ A resource object supports the following core properties.
 | `actions` | no | `[]` / no custom actions | Custom row actions shown by the resource grid. |
 | `titleExpression` | no | unset | JavaScript expression/template used when a resource-specific title is needed. Specify the title / name field if available |
 | `titleField` | no | unset | Field used as the record's title (e.g. `"name"`). Required for readable relation titles such as a parent product's name. Self-referencing resources fall back to their first `searchable` text field automatically |
+| `selectableWhen` | no | unset | JavaScript predicate over a record of this resource (e.g. `"data.isMain === true"`) that restricts every link pointing at it. A field's `optionFilter` overrides it. See `docs/option_filters.md` |
 
 ### Available Field Types
 Use one of the following field types:
@@ -155,6 +156,8 @@ The behavioral defaults are important. Do not assume that omission means `false`
 | `targetEntity` | unset | Optional override for the child entity class name. Derived automatically from `resource` (e.g. `order_items` -> `OrderItem`), so normally omit it |
 | `lookup` | unset | Auto-lookup configuration to snapshot values from a related resource (e.g. `{ resource: "products", matchField: "id", matchValue: "data.productId", targetField: "price" }`) |
 | `selfReference` | `false` | Optional marker for a `select` that references its own resource. Self references are detected automatically from `resource`, so it is normally not needed |
+| `optionFilter` | unset | JS predicate deciding which referenced records a `select`/`tags` may offer (e.g. `"data.isVariant === true"`). Overrides the referenced resource's `selectableWhen` |
+| `optionFilters` | unset | Query filters sent to the referenced resource's list endpoint before options are built (e.g. `{ isMain: true }`). Keys must be real columns; `optionFilter` runs on the returned rows |
 | `scale` | `2` (for `decimal`) | Number of decimal places |
 | `precision` | `10` (for `decimal`) | Total digits stored |
 | `integer` | `false` | Restrict numeric field to whole numbers |
@@ -279,6 +282,8 @@ load_skill({
 - `docs/lookup.md`: Load data against a resource (e.g. automatically load price agaisnt a product for UX)
 
 - `docs/relations.md`: Self-referencing (hierarchical) resources — parent/child records in one resource (e.g. product categories or a product hierarchy), including cycle rules and readable parent titles
+
+- `docs/option_filters.md`: Restrict which records a select/link may offer (e.g. only variants in sales, only main-level accounts in vouchers — including the self-link), with `selectableWhen`, `optionFilter`, and `optionFilters`
 
 - `docs/editing.md`: Edit an existing resource (e.g. add phone # to existing customer). **Load this first whenever you need to change a resource that already exists** — it covers `sync_schema` operations, how to change a field without renaming it, and the common mistakes that get rejected.
 

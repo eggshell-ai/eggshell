@@ -48,6 +48,11 @@ struct Field {
     sql_expression: Option<String>,
     display_rules: Option<Value>,
     target_entity: Option<String>,
+    /// JS predicate deciding whether a referenced record may be selected
+    /// (e.g. `"data.isVariant === true"`). Overrides the resource default.
+    option_filter: Option<String>,
+    /// Declarative prefilter sent to the referenced resource's index endpoint.
+    option_filters: Option<Value>,
 }
 
 impl Field {
@@ -158,6 +163,10 @@ struct Resource {
     /// Field used as the record's human-readable title (e.g. `name`).
     /// Required for `getTitle()` to return something other than the id.
     title_field: Option<String>,
+    /// JS predicate deciding whether a record of this resource can be picked in
+    /// any field that references it (e.g. `"data.isMain === true"`). A field's
+    /// `optionFilter` overrides it.
+    selectable_when: Option<String>,
     actions: Option<Vec<ResourceAction>>,
 }
 
@@ -287,7 +296,7 @@ impl Tool for SyncSchemaTool {
         "sync_schema"
     }
     fn description(&self) -> &str {
-        "Creates or edits resources and generates React frontend resources and Symfony backend PHP entities, then runs migrations. Use `resources` to create or fully replace resources. Use `operations` for incremental edits (add/update/remove/move fields, update resource properties, remove resources) without re-emitting the whole resource. For `type: \"table\"` fields, pass the child resource name in `resource` (e.g. \"order_items\"); the child PHP entity class (e.g. OrderItem) is derived automatically, so `targetEntity` is not required. A resource can reference itself for a hierarchy: use `type: \"select\"` with `resource` set to the resource's own name in the same call (the parent must stay optional, and `titleField` gives the parent a readable title)."
+        "Creates or edits resources and generates React frontend resources and Symfony backend PHP entities, then runs migrations. Use `resources` to create or fully replace resources. Use `operations` for incremental edits (add/update/remove/move fields, update resource properties, remove resources) without re-emitting the whole resource. For `type: \"table\"` fields, pass the child resource name in `resource` (e.g. \"order_items\"); the child PHP entity class (e.g. OrderItem) is derived automatically, so `targetEntity` is not required. A resource can reference itself for a hierarchy: use `type: \"select\"` with `resource` set to the resource's own name in the same call (the parent must stay optional, and `titleField` gives the parent a readable title). Restrict the records a `select`/`tags` field offers with `optionFilter` (a JS predicate on each referenced record) or `optionFilters` (query filters sent to the referenced endpoint); set `selectableWhen` on the referenced resource to apply a default to every link, including its self-link."
     }
     fn parameters(&self) -> &Map<String, Value> {
         &self.parameters
@@ -356,6 +365,7 @@ impl Tool for SyncSchemaTool {
                 .map_err(|error| {
                     format!("Resource '{name}' is not a valid resource definition: {error}")
                 })?;
+            validate_selectable_when(&resource)?;
             for field in &resource.fields {
                 if RESERVED_COLUMN_NAMES.contains(&field.name.as_str()) {
                     return Err(format!(
@@ -376,6 +386,7 @@ impl Tool for SyncSchemaTool {
                 validate_field_type(&resource, field)?;
                 validate_foreign_conversion(&resource, field)?;
                 validate_self_link(&resource, field)?;
+                validate_option_filter(&resource, field)?;
                 // Validate computed expressions here, before any generated file
                 // is written or a migration is run. Otherwise a bad expression
                 // reaches `schemas.json` and only surfaces later from
@@ -1627,6 +1638,72 @@ fn validate_foreign_conversion(resource: &Resource, field: &Field) -> Result<(),
     ))
 }
 
+/// Rejects option scoping that cannot work.
+///
+/// Only a resource-backed dropdown has records to filter: a static `options`
+/// select, a plain text field, or a child table has no referenced records, so
+/// an `optionFilter`/`optionFilters` there would be silently ignored.
+fn validate_option_filter(resource: &Resource, field: &Field) -> Result<(), String> {
+    let predicate = field.option_filter.as_deref();
+    if predicate.is_some_and(|expr| expr.trim().is_empty()) {
+        return Err(format!(
+            "Field '{}' on resource '{}' has an empty `optionFilter`. Provide a JavaScript \
+             predicate over the referenced record, e.g. \"data.isMain === true\", or remove \
+             `optionFilter`.",
+            field.name, resource.name
+        ));
+    }
+    if let Some(filters) = &field.option_filters {
+        if !filters.is_object() {
+            return Err(format!(
+                "Field '{}' on resource '{}' has an `optionFilters` value that is not an object. \
+                 Pass a query filter object such as {{ \"isMain\": true }}.",
+                field.name, resource.name
+            ));
+        }
+    }
+
+    let has_filters = predicate.is_some() || field.option_filters.is_some();
+    if !has_filters {
+        return Ok(());
+    }
+
+    if !matches!(field.field_type.as_str(), "select" | "tags") {
+        return Err(format!(
+            "Field '{}' on resource '{}' sets `optionFilter`/`optionFilters` but is \
+             `type: \"{}\"`. Only resource-backed `select` and `tags` fields render a record \
+             dropdown, so use one of those types for a filtered link.",
+            field.name, resource.name, field.field_type
+        ));
+    }
+    if field.referenced_resource_name().is_none() {
+        return Err(format!(
+            "Field '{}' on resource '{}' sets `optionFilter`/`optionFilters` but has no \
+             `resource` to filter. Add `resource: \"<referenced resource>\"` or remove the \
+             option filter.",
+            field.name, resource.name
+        ));
+    }
+
+    Ok(())
+}
+
+/// Rejects an empty resource-level `selectableWhen` predicate.
+fn validate_selectable_when(resource: &Resource) -> Result<(), String> {
+    if resource
+        .selectable_when
+        .as_deref()
+        .is_some_and(|expr| expr.trim().is_empty())
+    {
+        return Err(format!(
+            "Resource '{}' has an empty `selectableWhen`. Provide a JavaScript predicate over \
+             each record, e.g. \"data.isMain === true\", or remove `selectableWhen`.",
+            resource.name
+        ));
+    }
+    Ok(())
+}
+
 /// Rejects a self-reference that cannot work as a hierarchy.
 ///
 /// A resource pointing at itself is supported, but only as an optional
@@ -1787,6 +1864,14 @@ fn frontend_code(r: &Resource, _class: &str) -> String {
     {
         extra.push_str(&format!("  titleField: {},\n", js(title_field)));
     }
+    if let Some(selectable) = r
+        .selectable_when
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        extra.push_str(&format!("  selectableWhen: {},\n", js(selectable)));
+    }
     format!("import defineResource from '../utils/defineResource';\nimport field from '../utils/field';\n\nexport default defineResource({{\n  name: {},\n  endpoint: {},\n  fields: [\n{}\n  ],\n{}  titleExpression: {}\n}});\n", js(&r.name), js(&r.endpoint), fields, extra, js(r.title_expression.as_deref().unwrap_or("{id}")))
 }
 
@@ -1904,6 +1989,20 @@ fn field_js(f: &Field, resource_name: &str) -> String {
             v.to_string()
         };
         s.push_str(&format!("\n      .resource({})", rendered));
+    }
+    if let Some(expr) = f
+        .option_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|expr| !expr.is_empty())
+    {
+        s.push_str(&format!("\n      .optionFilter({})", js(expr)));
+    }
+    if let Some(filters) = &f.option_filters {
+        s.push_str(&format!(
+            "\n      .optionFilters({})",
+            serde_json::to_string(filters).unwrap_or_default()
+        ));
     }
     if let Some(v) = &f.columns {
         s.push_str(&format!("\n      .columns({})", v));
@@ -3253,6 +3352,106 @@ mod tests {
 
         let error = validate_self_link(&resource, &resource.fields[0]).unwrap_err();
         assert!(error.contains("must use `type: \"select\"`"), "{error}");
+    }
+
+    #[test]
+    fn emits_option_filter_and_selectable_when() {
+        let resource: Resource = serde_json::from_value(json!({
+            "name": "accounts",
+            "endpoint": "/accounts",
+            "selectableWhen": "data.isMain === true",
+            "fields": [
+                { "name": "name", "type": "text", "searchable": true },
+                {
+                    "name": "parentId",
+                    "type": "select",
+                    "resource": "accounts",
+                    "optionFilter": "data.isMain === true",
+                    "optionFilters": { "isMain": true }
+                }
+            ]
+        }))
+        .unwrap();
+
+        let code = frontend_code(&resource, "Account");
+        assert!(code.contains("selectableWhen: \"data.isMain === true\""), "{code}");
+        assert!(code.contains(".optionFilter(\"data.isMain === true\")"), "{code}");
+        assert!(code.contains(".optionFilters({\"isMain\":true})"), "{code}");
+        assert!(validate_option_filter(&resource, &resource.fields[1]).is_ok());
+        assert!(validate_selectable_when(&resource).is_ok());
+    }
+
+    #[test]
+    fn rejects_option_filter_without_resource() {
+        let resource: Resource = serde_json::from_value(json!({
+            "name": "sales",
+            "endpoint": "/sales",
+            "fields": [
+                {
+                    "name": "status",
+                    "type": "select",
+                    "options": { "open": "Open" },
+                    "optionFilter": "data.active === true"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let error = validate_option_filter(&resource, &resource.fields[0]).unwrap_err();
+        assert!(error.contains("has no `resource` to filter"), "{error}");
+    }
+
+    #[test]
+    fn rejects_option_filter_on_non_dropdown_field() {
+        let resource: Resource = serde_json::from_value(json!({
+            "name": "sales",
+            "endpoint": "/sales",
+            "fields": [
+                {
+                    "name": "customerId",
+                    "type": "number",
+                    "resource": "customers",
+                    "optionFilter": "data.active === true"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let error = validate_option_filter(&resource, &resource.fields[0]).unwrap_err();
+        assert!(error.contains("Only resource-backed `select` and `tags`"), "{error}");
+    }
+
+    #[test]
+    fn rejects_empty_option_filter_and_selectable_when() {
+        let resource: Resource = serde_json::from_value(json!({
+            "name": "accounts",
+            "endpoint": "/accounts",
+            "selectableWhen": "   ",
+            "fields": [
+                { "name": "parentId", "type": "select", "resource": "accounts", "optionFilter": " " }
+            ]
+        }))
+        .unwrap();
+
+        let filter_error = validate_option_filter(&resource, &resource.fields[0]).unwrap_err();
+        assert!(filter_error.contains("empty `optionFilter`"), "{filter_error}");
+        let resource_error = validate_selectable_when(&resource).unwrap_err();
+        assert!(resource_error.contains("empty `selectableWhen`"), "{resource_error}");
+    }
+
+    #[test]
+    fn rejects_non_object_option_filters() {
+        let resource: Resource = serde_json::from_value(json!({
+            "name": "sales",
+            "endpoint": "/sales",
+            "fields": [
+                { "name": "customerId", "type": "select", "resource": "customers", "optionFilters": "active" }
+            ]
+        }))
+        .unwrap();
+
+        let error = validate_option_filter(&resource, &resource.fields[0]).unwrap_err();
+        assert!(error.contains("not an object"), "{error}");
     }
 
     #[test]
