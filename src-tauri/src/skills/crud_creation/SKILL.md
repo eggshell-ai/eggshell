@@ -92,6 +92,7 @@ A resource object supports the following core properties.
 | `fields` | yes | none | Array of field definitions. |
 | `actions` | no | `[]` / no custom actions | Custom row actions shown by the resource grid. |
 | `titleExpression` | no | unset | JavaScript expression/template used when a resource-specific title is needed. Specify the title / name field if available |
+| `titleField` | no | unset | Field used as the record's title (e.g. `"name"`). Required for readable relation titles such as a parent product's name. Self-referencing resources fall back to their first `searchable` text field automatically |
 
 ### Available Field Types
 Use one of the following field types:
@@ -153,6 +154,7 @@ The behavioral defaults are important. Do not assume that omission means `false`
 | `map` | unset | Foreign key property name connecting child items to parent (e.g. `"orderId"`) |
 | `targetEntity` | unset | Optional override for the child entity class name. Derived automatically from `resource` (e.g. `order_items` -> `OrderItem`), so normally omit it |
 | `lookup` | unset | Auto-lookup configuration to snapshot values from a related resource (e.g. `{ resource: "products", matchField: "id", matchValue: "data.productId", targetField: "price" }`) |
+| `selfReference` | `false` | Optional marker for a `select` that references its own resource. Self references are detected automatically from `resource`, so it is normally not needed |
 | `scale` | `2` (for `decimal`) | Number of decimal places |
 | `precision` | `10` (for `decimal`) | Total digits stored |
 | `integer` | `false` | Restrict numeric field to whole numbers |
@@ -276,6 +278,8 @@ load_skill({
 
 - `docs/lookup.md`: Load data against a resource (e.g. automatically load price agaisnt a product for UX)
 
+- `docs/relations.md`: Self-referencing (hierarchical) resources — parent/child records in one resource (e.g. product categories or a product hierarchy), including cycle rules and readable parent titles
+
 - `docs/editing.md`: Edit an existing resource (e.g. add phone # to existing customer). **Load this first whenever you need to change a resource that already exists** — it covers `sync_schema` operations, how to change a field without renaming it, and the common mistakes that get rejected.
 
 - `docs/row_actions.md`: Explains row actions with custom popups and API format (e.g. Add a "Converted" button on each lead, add a quick "Activate / Deactivate" button)
@@ -314,7 +318,8 @@ The option keys are stored values. The option values are display labels.
 
 ### Dynamic Dropdown with Resource
 
-It requires that `products` resource is already created.
+The referenced resource can already exist or be created in the same `sync_schema`
+call — order within the call does not matter.
 
 ```javascript
 {
@@ -325,6 +330,37 @@ It requires that `products` resource is already created.
   resource: "products"
 }
 ```
+
+### Self-Referencing (Hierarchical) Resources
+
+A resource can reference itself. Use `type: "select"` with `resource` set to the
+resource's own name; `sync_schema` detects it, emits the parent dropdown, keeps
+the record (and its descendants) out of its own options, and rejects cycles on
+save. Do **not** create the resource first and edit it afterwards, and do not use
+`type: "foreign"` for this. Load `docs/relations.md` for the full example.
+
+```javascript
+{
+  name: "products",
+  endpoint: "/products",
+  titleField: "name",
+  fields: [
+    { name: "name", type: "text", label: "Name", required: true, searchable: true },
+    { name: "sku", type: "text", label: "SKU", required: true, unique: true },
+    {
+      name: "parentId",
+      type: "select",
+      label: "Parent Product",
+      resource: "products",
+      filterable: true
+    }
+  ]
+}
+```
+
+- A self-reference must stay optional: `required: true` is rejected because
+  top-level records would have no parent.
+- Set `titleField` so the parent column and dropdown show the name instead of the id.
 
 ### Foreign-key storage types (read before writing backend code)
 

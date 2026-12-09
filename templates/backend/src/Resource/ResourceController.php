@@ -174,6 +174,68 @@ abstract class ResourceController extends AbstractController
     }
 
     /**
+     * Reject self-referencing hierarchy cycles before saving.
+     *
+     * Any `#[Relation]` property that points at the same entity is a hierarchy
+     * parent, and must not lead — directly or through its ancestors — back at
+     * the record being saved. Relations to a different entity are ignored. The
+     * frontend hides those options, but the check belongs here too: direct API
+     * calls must not be able to create a cycle.
+     *
+     * @return array<string, string|list<string>>
+     */
+    protected function validateRelationCycles(object $entity, string $action): array
+    {
+        if ($action !== 'update' || !isset($entity->id) || $entity->id === null) {
+            return [];
+        }
+
+        $errors = [];
+        $recordId = (int) $entity->id;
+        $entityClass = get_class($entity);
+        $reflection = new ReflectionClass($entity);
+        $repository = $this->entityManager->getRepository($entityClass);
+
+        foreach ($reflection->getProperties() as $property) {
+            $attributes = $property->getAttributes(Relation::class);
+            if (empty($attributes)) {
+                continue;
+            }
+
+            /** @var Relation $relation */
+            $relation = $attributes[0]->newInstance();
+            if ($relation->targetEntity !== $entityClass) {
+                continue;
+            }
+
+            $visited = [$recordId => true];
+            $current = $property->getValue($entity);
+            $steps = 0;
+
+            while ($current !== null && $current !== '' && $steps < 1000) {
+                $currentId = (int) $current;
+                if (isset($visited[$currentId])) {
+                    $errors[$property->getName()] = [
+                        'This record cannot be its own ancestor.',
+                    ];
+                    break;
+                }
+
+                $visited[$currentId] = true;
+                $parent = $repository->find($currentId);
+                if ($parent === null || get_class($parent) !== $entityClass) {
+                    break;
+                }
+
+                $current = $property->getValue($parent);
+                $steps++;
+            }
+        }
+
+        return $errors;
+    }
+
+    /**
      * Run all before-save hooks for this resource.
      *
      * Hooks implementing BeforeSavesResource run during store and update,
@@ -387,6 +449,7 @@ abstract class ResourceController extends AbstractController
 
         // Run validation hooks
         $hookErrors = $this->runValidationHooks($record, $data, 'store');
+        $hookErrors = array_merge_recursive($hookErrors, $this->validateRelationCycles($record, 'store'));
         if (!empty($hookErrors)) {
             return $this->hookValidationErrorResponse($hookErrors);
         }
@@ -455,6 +518,7 @@ abstract class ResourceController extends AbstractController
 
         // Run validation hooks
         $hookErrors = $this->runValidationHooks($record, $data, 'update');
+        $hookErrors = array_merge_recursive($hookErrors, $this->validateRelationCycles($record, 'update'));
         if (!empty($hookErrors)) {
             return $this->hookValidationErrorResponse($hookErrors);
         }
@@ -700,7 +764,10 @@ abstract class ResourceController extends AbstractController
 
                 if ($foreignId !== null) {
                     $targetRepo = $this->entityManager->getRepository($targetEntityClass);
-                    $targetEntity = $targetRepo->find($foreignId);
+                    // `select` references are stored as `?string`, while generated
+                    // entity ids are integers — cast so Doctrine finds the record.
+                    $lookupId = is_numeric($foreignId) ? (int) $foreignId : $foreignId;
+                    $targetEntity = $targetRepo->find($lookupId);
                     if ($targetEntity && method_exists($targetEntity, 'getTitle')) {
                         if (property_exists($entity, $titlePropName)) {
                             $entity->$titlePropName = $targetEntity->getTitle();

@@ -223,6 +223,11 @@ class FieldBuilder implements Field {
     this._config.lookup = config;
     return this;
   }
+
+  selfReference(isSelfReference: boolean = true): Field {
+    this._config.selfReference = isSelfReference;
+    return this;
+  }
 }
 
 /**

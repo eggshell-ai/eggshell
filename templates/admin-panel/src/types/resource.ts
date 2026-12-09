@@ -68,6 +68,12 @@ export interface FieldConfig {
     overwrite?: boolean;
     [key: string]: any;
   };
+  /**
+   * Marks a `select` field whose `resource` is the resource that owns it.
+   * The parent dropdown then excludes the record being edited (and its
+   * descendants) so a hierarchy cannot point at itself.
+   */
+  selfReference?: boolean;
   [key: string]: any;
 }
 
@@ -107,6 +113,7 @@ export interface Field {
   transforms(transforms: any[]): Field;
   displayRules(rules: any[]): Field;
   lookup(config: any): Field;
+  selfReference(isSelfReference?: boolean): Field;
 }
 
 /**
@@ -206,6 +213,8 @@ export interface Resource<T = any> {
   actions?: ResourceAction[];
   /** Base endpoint used to execute custom actions */
   endpoint?: string;
+  /** Field used as the record's human-readable title (e.g. `name`) */
+  titleField?: string;
 }
 
 /**

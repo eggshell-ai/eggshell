@@ -2,6 +2,16 @@ import { Resource, FieldConfig, Field, ResourceAction } from '../types/resource'
 import { createCrudService } from '../api/createCrudService';
 
 /**
+ * Resources registered by `defineResource`, keyed by resource name.
+ *
+ * String-named `resource` references are resolved from this registry first so
+ * self-referencing (and mutually referencing) resources work regardless of
+ * module load order; `require` stays as a fallback for resources that have not
+ * been registered yet.
+ */
+const resourceRegistry: Record<string, any> = {};
+
+/**
  * defineResource utility function
  * Converts the given object and returns the resource
  * If endpoint is provided instead of service, a CRUD service will be auto-generated
@@ -18,6 +28,7 @@ export function defineResource<T = any>(config: {
     delete: string,
   };
   actions?: ResourceAction[];
+  titleField?: string;
 }): Resource<T> {
   const service = config.service || (config.endpoint ? createCrudService<T>(config.endpoint) : undefined);
   
@@ -25,7 +36,7 @@ export function defineResource<T = any>(config: {
     throw new Error('Either service or endpoint must be provided');
   }
 
-  return {
+  const resource: Resource<T> = {
     name: config.name,
     service,
     fields: config.fields.map(field => {
@@ -37,10 +48,12 @@ export function defineResource<T = any>(config: {
           get() {
             if (!resolvedResource) {
               try {
-                const resModule = require(`../resources/${resourceName}`);
-                resolvedResource = resModule.default || resModule;
+                resolvedResource = resourceRegistry[resourceName] || require(`../resources/${resourceName}`);
               } catch (error) {
                 console.error(`[defineResource] Could not resolve resource "${resourceName}":`, error);
+              }
+              if (resolvedResource && resolvedResource.default) {
+                resolvedResource = resolvedResource.default;
               }
             }
             return resolvedResource;
@@ -55,8 +68,13 @@ export function defineResource<T = any>(config: {
     actions: config.actions?.map((action: any) =>
       typeof action?.config === 'function' ? action.config() : action
     ),
-    endpoint: config.endpoint || (service as any)?.endpoint
+    endpoint: config.endpoint || (service as any)?.endpoint,
+    titleField: config.titleField,
   };
+
+  resourceRegistry[config.name] = resource;
+
+  return resource;
 }
 
 export default defineResource;
