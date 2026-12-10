@@ -12,7 +12,23 @@ The `DataTable` component (`components/crud/DataTable`) provides a table with in
 - `filters`: Array of filter definitions:
   - `{ name: "dateRange", type: "dateRange", label: "Date Range" }`
   - `{ name: "status", type: "select", label: "Status", options: { draft: "Draft", confirmed: "Confirmed" } }`
+  - `{ name: "customerId", type: "select", label: "Customer", resource: "customers" }`
   - `{ name: "search", type: "text", label: "Search" }`
+
+  Resource-backed select filters (`resource`) load their options from the referenced
+  resource instead of requiring a hand-written `options` map:
+
+  - `resource`: a resource name (e.g. `"customers"`, resolved from
+    `src/resources/<name>`) or an imported resource definition. Options are labelled
+    by the resource's `titleField`, falling back to `name`/`label`/`title`/`id`.
+  - `optionFilters`: server-side narrowing sent to the resource list endpoint as
+    `filters[...]` (e.g. `{ isMain: true }`).
+  - `optionFilter`: optional JavaScript predicate evaluated against each record
+    (e.g. `"data.isActive === true"`).
+  - Static `options` take precedence over `resource` when both are provided.
+  - A resource's `selectableWhen` is **not** applied to report filters: that predicate
+    scopes what may be linked in CRUD forms, not what may be reported on. Use
+    `optionFilter`/`optionFilters` to narrow report dropdowns explicitly.
 - `params`: Object of constant query parameters to pass to the endpoint
 - `showTotal`: Optional boolean. When `true`, automatically renders a fixed bottom summary row for column totals. (Also auto-enabled if any column specifies `total` or `totalLabel`, or if the API response returns `totals`/`summary`).
 - `totalScope`: Optional `'all' | 'page'` (defaults to `'all'`). Controls whether column totals aggregate all fetched records or only the current page.
@@ -97,6 +113,7 @@ export default function OrderReportPage() {
       label: 'Order Status',
       options: { draft: 'Draft', confirmed: 'Confirmed', shipped: 'Shipped', cancelled: 'Cancelled' },
     },
+    { name: 'customerId', type: 'select', label: 'Customer', resource: 'customers' },
   ];
 
   return (

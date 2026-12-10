@@ -12,6 +12,29 @@ import { createCrudService } from '../api/createCrudService';
 const resourceRegistry: Record<string, any> = {};
 
 /**
+ * Resolves a resource reference to its definition.
+ *
+ * Accepts an already-resolved resource or a resource name. Names are looked up
+ * in the registry first, then lazily loaded from `../resources/<name>` so pages
+ * that never import the resource (e.g. standalone reports) can still use it.
+ * Returns `undefined` when the reference cannot be resolved.
+ */
+export function resolveResource(ref?: string | Resource | any): Resource | undefined {
+  if (ref === undefined || ref === null || ref === '') return undefined;
+  if (typeof ref !== 'string') return ref;
+  if (resourceRegistry[ref]) return resourceRegistry[ref];
+  try {
+    const mod = require(`../resources/${ref}`);
+    const resolved = mod?.default ?? mod;
+    resourceRegistry[ref] = resolved;
+    return resolved;
+  } catch (error) {
+    console.error(`[defineResource] Could not resolve resource "${ref}":`, error);
+    return undefined;
+  }
+}
+
+/**
  * defineResource utility function
  * Converts the given object and returns the resource
  * If endpoint is provided instead of service, a CRUD service will be auto-generated
@@ -48,14 +71,7 @@ export function defineResource<T = any>(config: {
         Object.defineProperty(fieldConfig, 'resource', {
           get() {
             if (!resolvedResource) {
-              try {
-                resolvedResource = resourceRegistry[resourceName] || require(`../resources/${resourceName}`);
-              } catch (error) {
-                console.error(`[defineResource] Could not resolve resource "${resourceName}":`, error);
-              }
-              if (resolvedResource && resolvedResource.default) {
-                resolvedResource = resolvedResource.default;
-              }
+              resolvedResource = resolveResource(resourceName);
             }
             return resolvedResource;
           },

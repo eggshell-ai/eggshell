@@ -87,6 +87,10 @@ dropdown, on top of the automatic self/descendant exclusion. For example, a
 chart-of-accounts marked `selectableWhen: "data.isMain === true"` only offers
 main-level accounts as parents. See `docs/option_filters.md`.
 
+Standalone report `DataTable` filters accept the same `resource` reference
+(`{ name, type: "select", resource: "customers" }`) and `optionFilters`; they do not
+apply `selectableWhen`. See `analytics_and_reporting/docs/reports.md`.
+
 ## Editing an existing resource
 
 To add a parent to a resource that is already synced, use `sync_schema` operations
