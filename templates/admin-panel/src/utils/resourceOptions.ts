@@ -1,13 +1,27 @@
 import type { FieldConfig, Resource } from '../types/resource';
+import { resolveResource } from './defineResource';
 
 export interface ResourceOption {
   label: string;
   value: any;
 }
 
+/**
+ * Resolves a resource reference to its definition.
+ *
+ * `defineResource` fields hold the resolved resource, while fields declared as
+ * plain JSON (e.g. inside a row-action `form` or `openForm` config) keep
+ * `resource` as a resource name. Both shapes are supported so option loading
+ * behaves the same in every form.
+ */
+const asResource = (resource?: Resource | any): Resource | any =>
+  typeof resource === 'string' ? resolveResource(resource) : resource;
+
 /** Field used for the option label, falling back to the conventional keys. */
-export const resourceTitleField = (resource?: Resource | any): string | undefined =>
-  resource && typeof resource === 'object' ? resource.titleField : undefined;
+export const resourceTitleField = (resource?: Resource | any): string | undefined => {
+  const target = asResource(resource);
+  return target && typeof target === 'object' ? target.titleField : undefined;
+};
 
 const labelOf = (item: any, resource?: Resource | any): any => {
   if (!item || typeof item !== 'object') return item;
@@ -34,7 +48,7 @@ export const loadResourceRecords = async (
   resource?: Resource | any,
   filters?: Record<string, any>
 ): Promise<any[]> => {
-  const service = resource?.service;
+  const service = asResource(resource)?.service;
   if (!service) return [];
   const config = optionFilterConfig(filters);
   if (typeof service.list === 'function') {
@@ -53,7 +67,7 @@ export const loadResourceRecord = async (
   resource?: Resource | any,
   id?: any
 ): Promise<any | undefined> => {
-  const service = resource?.service;
+  const service = asResource(resource)?.service;
   if (!service || typeof service.get !== 'function') return undefined;
   if (id === undefined || id === null || id === '') return undefined;
   try {
@@ -72,7 +86,7 @@ export const optionFilterOf = (field: FieldConfig): string => {
   const explicit = typeof field.optionFilter === 'string' ? field.optionFilter.trim() : '';
   if (explicit) return explicit;
 
-  const resource = field.resource;
+  const resource = asResource(field.resource);
   const fallback =
     resource && typeof resource === 'object' ? resource.selectableWhen : undefined;
   return typeof fallback === 'string' ? fallback.trim() : '';
@@ -158,6 +172,6 @@ export const collectDescendantIds = (
 export const isSelfReference = (field: FieldConfig, resourceName?: string): boolean => {
   if (field.selfReference) return true;
   if (!resourceName) return false;
-  const referenced = field.resource;
+  const referenced = asResource(field.resource);
   return Boolean(referenced && typeof referenced === 'object' && referenced.name === resourceName);
 };
