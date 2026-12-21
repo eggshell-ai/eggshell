@@ -23,8 +23,17 @@ interface ActionFormModalProps {
 }
 
 /** Resolve a field definition that may be a `Field` builder into its config. */
-const resolveField = (field: any): FieldConfig =>
-  typeof field?.config === 'function' ? field.config() : field;
+const resolveField = (field: any): FieldConfig => {
+  const config: FieldConfig =
+    typeof field?.config === 'function' ? field.config() : { ...field };
+
+  // Action fields are usually plain JSON, where `required` sits at the top
+  // level; the shared form engine reads it from `validations`.
+  if (config.required && !config.validations?.required) {
+    return { ...config, validations: { ...(config.validations || {}), required: {} } };
+  }
+  return config;
+};
 
 /** Replace `{id}` in an endpoint template with the record id. */
 const resolveEndpoint = (endpoint: string, record: any): string =>

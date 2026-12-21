@@ -68,6 +68,26 @@ export interface FieldConfig {
     overwrite?: boolean;
     [key: string]: any;
   };
+  /**
+   * Marks a `select` field whose `resource` is the resource that owns it.
+   * The parent dropdown then excludes the record being edited (and its
+   * descendants) so a hierarchy cannot point at itself.
+   */
+  selfReference?: boolean;
+  /**
+   * JavaScript predicate evaluated against each referenced record to decide
+   * whether it may be selected (e.g. `"data.isVariant === true"`).
+   *
+   * Overrides the referenced resource's `selectableWhen`. Applies to
+   * resource-backed `select` and `tags` fields everywhere options are rendered.
+   */
+  optionFilter?: string;
+  /**
+   * Query filters sent to the referenced resource's endpoint before options
+   * are built (e.g. `{ isMain: true }`). Keys must be real columns; the
+   * `optionFilter` predicate is applied on top of the returned records.
+   */
+  optionFilters?: Record<string, any>;
   [key: string]: any;
 }
 
@@ -107,6 +127,9 @@ export interface Field {
   transforms(transforms: any[]): Field;
   displayRules(rules: any[]): Field;
   lookup(config: any): Field;
+  selfReference(isSelfReference?: boolean): Field;
+  optionFilter(expression: string): Field;
+  optionFilters(filters: Record<string, any>): Field;
 }
 
 /**
@@ -206,6 +229,14 @@ export interface Resource<T = any> {
   actions?: ResourceAction[];
   /** Base endpoint used to execute custom actions */
   endpoint?: string;
+  /** Field used as the record's human-readable title (e.g. `name`) */
+  titleField?: string;
+  /**
+   * Default JavaScript predicate deciding whether a record of this resource may
+   * be picked in any field that references it (e.g. `"data.isMain === true"`).
+   * A field's `optionFilter` overrides it.
+   */
+  selectableWhen?: string;
 }
 
 /**

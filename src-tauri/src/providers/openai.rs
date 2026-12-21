@@ -95,6 +95,34 @@ impl OpenAiService {
             .bearer_auth(&settings.api_key)
     }
 
+    /// Sends one chat-completions payload, honouring cancellation while the
+    /// request is in flight. The status is left to the caller so it can read the
+    /// provider's error body.
+    async fn send_completion(
+        &self,
+        settings: &OpenAiSettings,
+        payload: &Value,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> LlmResult<reqwest::Response> {
+        let send_future = self
+            .request("chat/completions", settings)
+            .json(payload)
+            .send();
+        let Some(cancel_token) = cancel else {
+            return Ok(send_future.await?);
+        };
+        let cancel_token = cancel_token.clone();
+        let cancel_watcher = async move {
+            while !cancel_token.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            res = send_future => Ok(res?),
+            _ = cancel_watcher => Err("Execution interrupted by user.".into()),
+        }
+    }
+
     fn prompt_with_context(prompt: &str, context: Option<&Map<String, Value>>) -> String {
         let Some(context) = context.filter(|value| !value.is_empty()) else {
             return prompt.to_string();
@@ -180,58 +208,13 @@ impl LLMService for OpenAiService {
             if matches!(message.role, LLMMessageRole::System) {
                 continue;
             }
-            let mut value = serde_json::json!({
-                "role": match &message.role {
-                    LLMMessageRole::System => unreachable!(),
-                    LLMMessageRole::User => "user",
-                    LLMMessageRole::Assistant => "assistant",
-                    LLMMessageRole::Tool => "tool",
-                },
-                "content": message.content,
-            });
-            if let Some(tool_calls) = &message.tool_calls {
-                let normalized_calls = tool_calls
-                    .iter()
-                    .map(|call| {
-                        let mut call = call.clone();
-                        if let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) {
-                            if let Some(args) = function.get("arguments") {
-                                if !args.is_string() {
-                                    let serialized = match args {
-                                        Value::Null => "{}".to_string(),
-                                        other => other.to_string(),
-                                    };
-                                    function.insert("arguments".to_string(), Value::String(serialized));
-                                }
-                            }
-                        } else if let Some(args) = call.get("arguments") {
-                            // In case the tool call had top-level arguments instead of nested under function
-                            let serialized = match args {
-                                Value::String(s) => s.clone(),
-                                Value::Null => "{}".to_string(),
-                                other => other.to_string(),
-                            };
-                            let name = call.get("name").cloned().unwrap_or(Value::String("tool".to_string()));
-                            if let Some(call_obj) = call.as_object_mut() {
-                                call_obj.insert(
-                                    "function".to_string(),
-                                    serde_json::json!({
-                                        "name": name,
-                                        "arguments": serialized,
-                                    }),
-                                );
-                            }
-                        }
-                        call
-                    })
-                    .collect::<Vec<_>>();
-                value["tool_calls"] = Value::Array(normalized_calls);
-            }
-            if let Some(call_id) = &message.tool_call_id {
-                value["tool_call_id"] = Value::String(call_id.clone());
-            }
-            openai_messages.push(value);
+            openai_messages.push(openai_message(message));
         }
+        let missing_reasoning = openai_messages
+            .iter()
+            .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
+            .filter(|message| message.get("reasoning_content").is_none())
+            .count();
         let tool_definitions = tools
             .iter()
             .map(|tool| {
@@ -260,27 +243,42 @@ impl LLMService for OpenAiService {
             }
         }
 
-        let send_future = self
-            .request("chat/completions", &settings)
-            .json(&payload)
-            .send();
+        let mut response = self.send_completion(&settings, &payload, cancel.as_ref()).await?;
 
-        let response = if let Some(cancel_token) = &cancel {
-            let cancel_token = cancel_token.clone();
-            let cancel_watcher = async move {
-                while !cancel_token.load(Ordering::Relaxed) {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                }
-            };
-            tokio::select! {
-                res = send_future => res?.error_for_status()?,
-                _ = cancel_watcher => {
-                    return Err("Execution interrupted by user.".into());
-                }
+        // Some models reject any history that lacks the reasoning of an earlier
+        // assistant message (see the reflection/beam 400). Older sessions were
+        // recorded before reasoning was tracked, so retry once with a placeholder
+        // instead of failing the whole turn; a single space satisfies the check
+        // while an empty string does not.
+        if missing_reasoning > 0 && !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::BAD_REQUEST && body.contains("reasoning_content") {
+                let messages = payload["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mut message| {
+                        if message.get("role").and_then(Value::as_str) == Some("assistant")
+                            && message.get("reasoning_content").is_none()
+                        {
+                            message["reasoning_content"] = Value::String(" ".to_string());
+                        }
+                        message
+                    })
+                    .collect::<Vec<_>>();
+                payload["messages"] = Value::Array(messages);
+                response = self.send_completion(&settings, &payload, cancel.as_ref()).await?;
+            } else {
+                return Err(format!("provider returned {status}: {body}").into());
             }
-        } else {
-            send_future.await?.error_for_status()?
-        };
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("provider returned {status}: {body}").into());
+        }
 
         use eventsource_stream::Eventsource;
         use tokio_stream::StreamExt;
@@ -322,16 +320,10 @@ impl LLMService for OpenAiService {
                 };
 
                 // Extract reasoning delta if present
-                if let Some(r_delta) = delta
-                    .get("reasoning_content")
-                    .or_else(|| delta.get("thought"))
-                    .and_then(Value::as_str)
-                {
-                    if !r_delta.is_empty() {
-                        thought.push_str(r_delta);
-                        if let Some(cb) = &on_chunk {
-                            cb(crate::llm::StreamChunk::ThoughtDelta(r_delta.to_string()));
-                        }
+                if let Some(r_delta) = reasoning_delta(delta) {
+                    thought.push_str(&r_delta);
+                    if let Some(cb) = &on_chunk {
+                        cb(crate::llm::StreamChunk::ThoughtDelta(r_delta));
                     }
                 }
 
@@ -392,7 +384,8 @@ impl LLMService for OpenAiService {
         }
         Ok(serde_json::json!({
             "content": raw_content,
-            "thought": if thought.is_empty() { Value::Null } else { Value::String(thought) },
+            "thought": if thought.is_empty() { Value::Null } else { Value::String(thought.clone()) },
+            "reasoning": if thought.is_empty() { Value::Null } else { Value::String(thought) },
             "tool_calls": calls,
             "usage": usage,
         }))
@@ -424,5 +417,176 @@ impl LLMService for OpenAiService {
             })
             .unwrap_or_default();
         Ok(models)
+    }
+}
+
+/// Converts one conversation message into the JSON shape the API expects.
+///
+/// Assistant messages carry their reasoning as `reasoning_content`: models such
+/// as reflection/beam reject any later request where an earlier assistant
+/// message is missing it. An empty string counts as missing, which is why the
+/// history placeholder used on retry (see `send_completion`) is a single space.
+fn openai_message(message: &LLMMessage) -> Value {
+    let mut value = serde_json::json!({
+        "role": match &message.role {
+            LLMMessageRole::System => "system",
+            LLMMessageRole::User => "user",
+            LLMMessageRole::Assistant => "assistant",
+            LLMMessageRole::Tool => "tool",
+        },
+        "content": message.content,
+    });
+    if matches!(message.role, LLMMessageRole::Assistant) {
+        if let Some(reasoning) = message
+            .reasoning
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            value["reasoning_content"] = Value::String(reasoning.to_string());
+        }
+    }
+    if let Some(tool_calls) = &message.tool_calls {
+        let normalized_calls = tool_calls
+            .iter()
+            .map(|call| {
+                let mut call = call.clone();
+                if let Some(function) = call.get_mut("function").and_then(Value::as_object_mut) {
+                    if let Some(args) = function.get("arguments") {
+                        if !args.is_string() {
+                            let serialized = match args {
+                                Value::Null => "{}".to_string(),
+                                other => other.to_string(),
+                            };
+                            function.insert("arguments".to_string(), Value::String(serialized));
+                        }
+                    }
+                } else if let Some(args) = call.get("arguments") {
+                    // In case the tool call had top-level arguments instead of nested under function
+                    let serialized = match args {
+                        Value::String(s) => s.clone(),
+                        Value::Null => "{}".to_string(),
+                        other => other.to_string(),
+                    };
+                    let name = call.get("name").cloned().unwrap_or(Value::String("tool".to_string()));
+                    if let Some(call_obj) = call.as_object_mut() {
+                        call_obj.insert(
+                            "function".to_string(),
+                            serde_json::json!({
+                                "name": name,
+                                "arguments": serialized,
+                            }),
+                        );
+                    }
+                }
+                call
+            })
+            .collect::<Vec<_>>();
+        value["tool_calls"] = Value::Array(normalized_calls);
+    }
+    if let Some(call_id) = &message.tool_call_id {
+        value["tool_call_id"] = Value::String(call_id.clone());
+    }
+    value
+}
+
+/// Reasoning text carried by a streamed delta.
+///
+/// Providers disagree on the field name: DeepSeek and Command Code stream
+/// `reasoning_content`, OpenRouter-style endpoints stream `reasoning` (with the
+/// same text mirrored in `reasoning_details`), and a few use `thought`. The
+/// first non-empty form wins so a provider that sends several of them is not
+/// counted twice.
+fn reasoning_delta(delta: &Value) -> Option<String> {
+    for key in ["reasoning_content", "reasoning", "thought"] {
+        if let Some(text) = delta.get(key).and_then(Value::as_str) {
+            if !text.is_empty() {
+                return Some(text.to_string());
+            }
+        }
+    }
+    let details = delta.get("reasoning_details")?.as_array()?;
+    let joined = details
+        .iter()
+        .filter_map(|detail| detail.get("text").and_then(Value::as_str))
+        .collect::<String>();
+    (!joined.is_empty()).then_some(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assistant(reasoning: Option<&str>) -> LLMMessage {
+        LLMMessage {
+            role: LLMMessageRole::Assistant,
+            content: String::new(),
+            reasoning: reasoning.map(str::to_string),
+            tool_calls: Some(vec![json!({
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "read_schema", "arguments": { "resource": "sales" } }
+            })]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reasoning_is_echoed_on_assistant_messages_only() {
+        let message = openai_message(&assistant(Some("I should read the schema.")));
+        assert_eq!(
+            message["reasoning_content"].as_str(),
+            Some("I should read the schema.")
+        );
+        // Tool-call arguments are normalised back to a JSON string.
+        assert_eq!(
+            message["tool_calls"][0]["function"]["arguments"].as_str(),
+            Some("{\"resource\":\"sales\"}")
+        );
+
+        let without = openai_message(&assistant(None));
+        assert!(without.get("reasoning_content").is_none());
+
+        let user = openai_message(&LLMMessage {
+            role: LLMMessageRole::User,
+            content: "hi".to_string(),
+            reasoning: Some("not mine to echo".to_string()),
+            ..Default::default()
+        });
+        assert!(user.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn reasoning_is_read_from_every_known_delta_field() {
+        // Command Code / DeepSeek.
+        assert_eq!(
+            reasoning_delta(&json!({ "reasoning_content": "a" })).as_deref(),
+            Some("a")
+        );
+        // OpenRouter style, plus the mirrored structured form.
+        assert_eq!(
+            reasoning_delta(&json!({ "reasoning": "b" })).as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            reasoning_delta(&json!({ "thought": "c" })).as_deref(),
+            Some("c")
+        );
+        assert_eq!(
+            reasoning_delta(&json!({
+                "reasoning_details": [{ "type": "reasoning.text", "text": "d" }, { "text": "e" }]
+            }))
+            .as_deref(),
+            Some("de")
+        );
+        // A provider that sends both must not be counted twice.
+        assert_eq!(
+            reasoning_delta(&json!({ "reasoning": "b", "reasoning_details": [{ "text": "b" }] }))
+                .as_deref(),
+            Some("b")
+        );
+        assert!(reasoning_delta(&json!({})).is_none());
+        assert!(reasoning_delta(&json!({ "reasoning": "" })).is_none());
     }
 }

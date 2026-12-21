@@ -106,6 +106,30 @@ flags them in hand-written files.
 Frontend visibility is **not** authorization — backend routes must re-check
 permission and record state.
 
+## Self-referencing (hierarchical) resources
+
+A resource can point at itself (`type: "select"` + `resource: "<same resource>"`,
+e.g. a `parentId` on `products`). `sync_schema` detects this and generates, in the PHP
+entity, `#[Relation(targetEntity: self::class, titleKey: "<field>_title")]` and a
+transient `<field>_title` property. `ResourceController::loadRelationTitles()` fills
+the title, and `validateRelationCycles()` rejects ancestors on update (422). The parent
+stays optional — `required: true` is rejected. `titleField` on the resource (or the
+first `searchable` text field) backs `getTitle()`. The frontend detects the self
+reference at runtime and drops the edited record and its descendants from the parent
+dropdown. See the `crud_creation` runtime skill's `docs/relations.md`.
+
+### Option filters (which records a link may select)
+
+`selectableWhen` on a referenced resource (JS predicate over each record, e.g.
+`"data.isMain === true"`) restricts every link pointing at it, including its
+self-link. A field's `optionFilter` overrides it, and optional `optionFilters`
+narrow the fetch through the backend's existing `?filters[...]` index support.
+Filtering runs in `resourceOptions.ts` (`filterSelectableRecords`) and is applied in
+`FormField.tsx` (forms, tags, child tables, action modals) and `FilterField.tsx`,
+keeping the edited record's current value visible even when it no longer matches.
+It is UI scoping only — backend enforcement remains a validation hook. See the
+`crud_creation` runtime skill's `docs/option_filters.md`.
+
 ## Schema-driven generation (`sync_schema`)
 
 `SyncSchemaTool` (`src-tauri/src/tools/sync_schema.rs`) turns a schema

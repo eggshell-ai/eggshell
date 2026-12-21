@@ -107,14 +107,15 @@ interface is tagged for autoconfiguration.
 ```php
 namespace App\Service\PdfTemplate\Providers;
 
+use App\Entity\Customer;
+use App\Entity\Product;
 use App\Entity\Sale;
+use App\Entity\SaleItem;
 use App\Service\PdfTemplate\Model\CompanyModel;
 use App\Service\PdfTemplate\Model\InvoiceItemModel;
 use App\Service\PdfTemplate\Model\InvoiceModel;
-use App\Service\PdfTemplate\Model\TaxModel;
 use App\Service\PdfTemplate\PdfProviderInterface;
 use Doctrine\ORM\EntityManagerInterface;
-use App\Repository\SaleRepository;
 
 final class SaleInvoiceProvider implements PdfProviderInterface
 {
@@ -138,14 +139,46 @@ final class SaleInvoiceProvider implements PdfProviderInterface
             throw new \RuntimeException("Sale {$id} not found.");
         }
 
+        $customer = $sale->customerId !== null
+            ? $this->entityManager->getRepository(Customer::class)->find((int) $sale->customerId)
+            : null;
+
+        $saleItems = $this->entityManager
+            ->getRepository(SaleItem::class)
+            ->findBy(['saleId' => (int) $sale->id]);
+
+        // Resolve product labels in one query instead of one lookup per line.
+        $productIds = array_values(array_unique(array_filter(
+            array_map(static fn (SaleItem $item) => (int) $item->productId, $saleItems),
+            static fn (int $productId) => $productId > 0,
+        )));
+
+        $products = [];
+        if ($productIds !== []) {
+            foreach ($this->entityManager->getRepository(Product::class)->findBy(['id' => $productIds]) as $product) {
+                $products[(int) $product->id] = $product;
+            }
+        }
+
         $items = array_map(
-            static fn ($item) => new InvoiceItemModel(
-                name: (string) $item->productId,
-                quantity: (int) $item->quantity,
-                unitPrice: (float) $item->unitPrice,
-                total: round((float) $item->quantity * (float) $item->unitPrice, 2),
-            ),
-            $entityManager->getRepository(SaleItem::class)->findBy(['saleId' => $sale->id]),
+            static function (SaleItem $item) use ($products) {
+                $product = $products[(int) $item->productId] ?? null;
+                $label = trim((string) ($product?->name ?? ''));
+                if ($label === '') {
+                    $label = trim((string) ($product?->sku ?? ''));
+                }
+                if ($label === '') {
+                    $label = '#' . $item->productId;
+                }
+
+                return new InvoiceItemModel(
+                    name: $label,
+                    quantity: (int) $item->quantity,
+                    unitPrice: (float) $item->unitPrice,
+                    total: round((float) $item->quantity * (float) $item->unitPrice, 2),
+                );
+            },
+            $saleItems,
         );
 
         return ['invoice' => new InvoiceModel(
@@ -158,11 +191,11 @@ final class SaleInvoiceProvider implements PdfProviderInterface
                 email: '—',
                 taxNumber: '—',
             ),
-            customerName: (string) $sale->customerId,
-            customerPhone: '',
-            customerEmail: '',
+            customerName: $customer?->name ?? '',
+            customerPhone: $customer?->phone ?? '',
+            customerEmail: $customer?->email ?? '',
             items: $items,
-            taxes: [new TaxModel('VAT', 10, round((float) $sale->totalAmount * 0.1, 2))],
+            taxes: [],
             total: round((float) $sale->totalAmount, 2),
         )];
     }
@@ -174,6 +207,15 @@ Important:
 - `template()` must match a directory under `Templates/`.
 - `buildInputs()` keys must match the `inputs` names in `config.json`.
 - Read entities through `EntityManagerInterface`; do not inject the controller.
+- **Never pass a foreign-key id into a display field.** `InvoiceItemModel::name`,
+  `InvoiceModel::customerName`, and every other model string are rendered
+  verbatim by the template, so an id shows up in the PDF as a bare number.
+  Resolve each `*Id` through its repository (`Product`, `Customer`, …) and use
+  the entity's human-readable field: `name`, else `sku`, else `'#' . $id` so a
+  deleted record still renders something meaningful. Batch the lookups
+  (`findBy(['id' => $ids])`) instead of querying once per line item.
+- The Twig template renders whatever the provider supplies: a name showing up as
+  a number is a **provider** bug, not a template bug. Do not "fix" it in Twig.
 - Do not modify `SaleController` or any other existing controller. The module
   owns `/api/pdf/*`; if an existing controller already has an invoice action,
   leave it alone — the module route is the general one.
@@ -260,3 +302,4 @@ database and only `ROLE_ADMIN` (which bypasses checks) can use the endpoint.
 | `Declaration of ...::render(...) must be compatible with AbstractController::render(...)` | A controller method overrides an `AbstractController` method with a different signature | Rename the method (`show`, `download`, ...); never redefine `render`, `json`, `redirect*`, `forward`, `getUser`, `isGranted` |
 | Garbled characters | Non-ASCII text with the default font | The default `dejavusans` is safe; custom fonts need `fontDir` in `mpdf` config |
 | Blank PDF | mPDF ignores external CSS | Move styles into a `<style>` block in the Twig template |
+| PDF shows a bare number (e.g. `1`) where an item or customer name belongs | The provider passed a foreign-key id into a display field (`InvoiceItemModel::name`, `InvoiceModel::customerName`, …) | Resolve the referenced entity (`Product`, `Customer`) and pass its `name`; see "Never pass a foreign-key id into a display field" |

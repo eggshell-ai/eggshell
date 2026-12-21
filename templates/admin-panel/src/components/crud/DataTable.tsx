@@ -6,13 +6,27 @@ import { SearchOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import apiService from '../../api/apiService';
 import { formatCurrency, formatNumber } from '../../services/currencyService';
+import type { Resource } from '../../types/resource';
+import { resolveResource } from '../../utils/defineResource';
+import {
+  filterSelectableRecords,
+  loadResourceRecords,
+  toResourceOptions,
+} from '../../utils/resourceOptions';
+import type { ResourceOption } from '../../utils/resourceOptions';
 
-interface DataTableFilter {
+export interface DataTableFilter {
   name: string;
   type: 'select' | 'dateRange' | 'text';
   label?: string;
   placeholder?: string;
   options?: Record<string, string> | { label: string; value: any }[];
+  /** Resource name (e.g. "customers") or an imported resource definition. */
+  resource?: string | Resource | any;
+  /** Query filters sent to the resource endpoint before options are built. */
+  optionFilters?: Record<string, any>;
+  /** JavaScript predicate deciding which records may appear in the dropdown. */
+  optionFilter?: string;
 }
 
 export type DataTableTotalType = boolean | 'sum' | 'avg' | ((data: any[]) => React.ReactNode);
@@ -64,6 +78,87 @@ export default function DataTable({
   const [filterValues, setFilterValues] = useState<Record<string, any>>({});
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
+  const [resourceOptions, setResourceOptions] = useState<Record<string, ResourceOption[]>>({});
+  const [optionsLoading, setOptionsLoading] = useState<Record<string, boolean>>({});
+
+  // Stable signature so the option loader does not re-run on every render.
+  const serializedResourceFilters = JSON.stringify(
+    (filters || []).map((f) => [
+      f.name,
+      f.type,
+      typeof f.resource === 'string' ? f.resource : f.resource?.name,
+      f.optionFilters || null,
+      f.optionFilter || null,
+      Boolean(f.options),
+    ])
+  );
+
+  // Load dropdown options for resource-backed select filters. Static `options`
+  // always take precedence. `selectableWhen` is intentionally not applied here:
+  // it scopes what may be linked in CRUD forms, not what may be reported on.
+  useEffect(() => {
+    let isMounted = true;
+    const resourceFilters = (filters || []).filter(
+      (f) => f.type === 'select' && !f.options && f.resource
+    );
+
+    if (resourceFilters.length === 0) {
+      setResourceOptions({});
+      setOptionsLoading({});
+      return () => {
+        isMounted = false;
+      };
+    }
+
+    setOptionsLoading(
+      resourceFilters.reduce<Record<string, boolean>>((acc, f) => {
+        acc[f.name] = true;
+        return acc;
+      }, {})
+    );
+
+    const loadOptions = async () => {
+      const entries: Array<[string, ResourceOption[]]> = await Promise.all(
+        resourceFilters.map(async (f): Promise<[string, ResourceOption[]]> => {
+          const resource = resolveResource(f.resource);
+          if (!resource) return [f.name, []];
+
+          try {
+            const records = await loadResourceRecords(resource, f.optionFilters);
+            const predicate = typeof f.optionFilter === 'string' ? f.optionFilter.trim() : '';
+            const available = predicate
+              ? filterSelectableRecords(records, {
+                  type: 'select',
+                  name: f.name,
+                  optionFilter: predicate,
+                })
+              : records;
+            return [f.name, toResourceOptions(available, resource)];
+          } catch (error) {
+            console.warn(`[DataTable] Could not load options for filter "${f.name}":`, error);
+            return [f.name, []];
+          }
+        })
+      );
+
+      if (isMounted) {
+        setResourceOptions(Object.fromEntries(entries));
+        setOptionsLoading(
+          resourceFilters.reduce<Record<string, boolean>>((acc, f) => {
+            acc[f.name] = false;
+            return acc;
+          }, {})
+        );
+      }
+    };
+
+    loadOptions();
+
+    return () => {
+      isMounted = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serializedResourceFilters]);
 
   // Debounce search term changes to prevent spamming requests on typing
   useEffect(() => {
@@ -255,7 +350,7 @@ export default function DataTable({
                 ? f.options
                 : f.options
                 ? Object.entries(f.options).map(([val, label]) => ({ label: String(label), value: val }))
-                : [];
+                : resourceOptions[f.name] || [];
               return (
                 <Select
                   key={f.name}
@@ -263,6 +358,9 @@ export default function DataTable({
                   value={filterValues[f.name]}
                   onChange={(val) => handleFilterChange(f.name, val)}
                   options={opts}
+                  loading={optionsLoading[f.name]}
+                  showSearch
+                  optionFilterProp="label"
                   allowClear
                   style={{ minWidth: 160 }}
                 />

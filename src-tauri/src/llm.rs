@@ -140,6 +140,11 @@ pub enum LLMMessageRole {
 }
 
 /// A message in an LLM conversation.
+///
+/// `reasoning` holds the model's own reasoning for an assistant message. Some
+/// models (e.g. reflection/beam on Command Code, DeepSeek reasoner) reject any
+/// later request that does not echo it back as `reasoning_content`, so it is
+/// carried on the message and persisted with the conversation history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LLMMessage {
     pub role: LLMMessageRole,
@@ -152,6 +157,22 @@ pub struct LLMMessage {
     pub tool_args: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+}
+
+impl Default for LLMMessage {
+    fn default() -> Self {
+        Self {
+            role: LLMMessageRole::User,
+            content: String::new(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_args: None,
+            tool_calls: None,
+            reasoning: None,
+        }
+    }
 }
 
 /// Abstract service for executing prompts against an LLM.

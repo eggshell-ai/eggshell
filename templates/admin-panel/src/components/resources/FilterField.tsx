@@ -3,6 +3,8 @@
 import React, { useState, useEffect } from 'react';
 import { Form, Input as AntInput, Select, Checkbox, Row, Col } from 'antd';
 import type { FieldConfig } from '../../types/resource';
+import { filterSelectableRecords, loadResourceRecords, toResourceOptions } from '../../utils/resourceOptions';
+import type { ResourceOption } from '../../utils/resourceOptions';
 
 /** Name of the hidden form field tracking the "Is Empty" checkbox per field */
 export const isEmptyFlagName = (fieldName: string) => `${fieldName}__isEmpty`;
@@ -22,9 +24,41 @@ interface FilterFieldProps {
  */
 const FilterField: React.FC<FilterFieldProps> = ({ field }) => {
   const [isEmpty, setIsEmpty] = useState(false);
+  const [resourceOptions, setResourceOptions] = useState<ResourceOption[] | null>(null);
   const form = Form.useFormInstance();
 
   const label = field.label || field.name;
+
+  const staticOptions: ResourceOption[] | null = field.options
+    ? Object.entries(field.options).map(([value, optionLabel]) => ({ value, label: String(optionLabel) }))
+    : null;
+
+  // Resource-backed selects list the referenced records; the field's own
+  // `resource` definition is not a list of values (that used to render field
+  // names instead of records).
+  useEffect(() => {
+    if (field.type !== 'select' || field.options || !field.resource) {
+      setResourceOptions(null);
+      return;
+    }
+
+    let cancelled = false;
+    loadResourceRecords(field.resource, field.optionFilters)
+      .then((records) => {
+        if (!cancelled) {
+          setResourceOptions(
+            toResourceOptions(filterSelectableRecords(records, field), field.resource)
+          );
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setResourceOptions([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [field]);
 
   const renderControl = () => {
     switch (field.type) {
@@ -87,24 +121,19 @@ const FilterField: React.FC<FilterFieldProps> = ({ field }) => {
         );
 
       case 'select':
-      case 'foreign':
         return (
           <Form.Item name={field.name} noStyle>
             <Select
               placeholder={`Filter ${label}`}
               allowClear
-              options={
-                field.resource?.fields
-                  ?.filter((f: any) => typeof f !== 'function')
-                  .map((f: any) => ({
-                    label: f.label || f.name,
-                    value: f.name,
-                  })) || []
-              }
+              showSearch
+              optionFilterProp="label"
+              options={staticOptions ?? resourceOptions ?? []}
             />
           </Form.Item>
         );
 
+      case 'foreign':
       case 'number':
         return (
           <Form.Item name={field.name} noStyle>

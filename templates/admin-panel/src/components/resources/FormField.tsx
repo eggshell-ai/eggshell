@@ -7,6 +7,14 @@ import dayjs from 'dayjs';
 import type { FieldConfig } from '../../types/resource';
 import { validateField, validateWithHooks } from '../../utils/validation';
 import apiService from '../../api/apiService';
+import {
+  collectDescendantIds,
+  filterSelectableRecords,
+  isSelfReference,
+  loadResourceRecord,
+  loadResourceRecords,
+  toResourceOptions,
+} from '../../utils/resourceOptions';
 
 interface FormFieldProps {
   field: FieldConfig;
@@ -492,7 +500,7 @@ const FormField: React.FC<FormFieldProps> = ({ field, form, initialValues, name,
     if ((field.type === 'select' || field.type === 'tags') && field.resource && !staticOptions) {
       fetchOptions();
     }
-  }, [field]);
+  }, [field, record?.id]);
 
   // Apply default value for new records (only if no value is currently set)
   useEffect(() => {
@@ -512,32 +520,56 @@ const FormField: React.FC<FormFieldProps> = ({ field, form, initialValues, name,
     try {
       setLoading(true);
       const res = field.resource;
-      const service = res?.service;
-      let data: any[] = [];
-      if (service) {
-        if (typeof service.list === 'function') {
-          data = await service.list();
-        } else if (typeof service.query === 'function') {
-          data = await service.query();
+      const currentValue = form.getFieldValue(fullPath);
+      const records = await loadResourceRecords(res, field.optionFilters);
+
+      // `optionFilter` / the resource's `selectableWhen` restrict which
+      // referenced records may be picked (e.g. variants only, main-level
+      // accounts only).
+      let available = filterSelectableRecords(records, field);
+
+      // A self-referencing (hierarchical) field must not offer the record being
+      // edited or any of its descendants, otherwise saving creates a cycle.
+      // Auto-detection is limited to top-level fields; child-table rows pass a
+      // `parentName` and may legitimately reference the parent resource.
+      const excluded = new Set<string>();
+      const selfLink = isSelfReference(field, parentName ? undefined : resourceName);
+      if (selfLink && record?.id !== undefined && record?.id !== null) {
+        const descendants = collectDescendantIds(records, field.name, record.id);
+        descendants.add(String(record.id));
+        descendants.forEach((id) => excluded.add(id));
+        available = available.filter((item: any) => {
+          const id = item?.id;
+          return id === undefined || id === null || !excluded.has(String(id));
+        });
+      }
+
+      // Keep an existing value selectable even when it is filtered out (e.g. a
+      // legacy parent, or a record hidden by `optionFilters` server-side), so
+      // editing a record does not silently replace or lose its label.
+      if (currentValue !== undefined && currentValue !== null && currentValue !== '') {
+        const currentKey = String(currentValue);
+        const alreadyListed = available.some((item: any) => String(item?.id) === currentKey);
+        if (!alreadyListed && !excluded.has(currentKey)) {
+          const current =
+            records.find((item: any) => String(item?.id) === currentKey) ??
+            (await loadResourceRecord(res, currentValue));
+          if (current) {
+            available = [...available, current];
+          }
         }
       }
-      // Handle different response formats
-      if (Array.isArray(data)) {
-        const mappedOptions = data.map((item: any) => ({ 
-          label: item.name || item.label || item.title || item.id, 
-          value: item.id || item.value 
-        }));
-        setOptions(mappedOptions);
 
-        // Auto-map current text/label value (e.g., "ROLE_ADMIN") to its option ID value (e.g., 1)
-        const currentValue = form.getFieldValue(fullPath);
-        if (currentValue !== undefined && currentValue !== null) {
-          const matchingOption = mappedOptions.find(
-            (opt) => opt.label === currentValue || String(opt.value) === String(currentValue)
-          );
-          if (matchingOption && matchingOption.value !== currentValue) {
-            form.setFieldValue(fullPath, matchingOption.value);
-          }
+      const mappedOptions = toResourceOptions(available, res);
+      setOptions(mappedOptions);
+
+      // Auto-map current text/label value (e.g., "ROLE_ADMIN") to its option ID value (e.g., 1)
+      if (currentValue !== undefined && currentValue !== null) {
+        const matchingOption = mappedOptions.find(
+          (opt) => opt.label === currentValue || String(opt.value) === String(currentValue)
+        );
+        if (matchingOption && matchingOption.value !== currentValue) {
+          form.setFieldValue(fullPath, matchingOption.value);
         }
       }
     } catch (error) {
